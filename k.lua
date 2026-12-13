@@ -17319,7 +17319,7 @@ end
 return {
 Accent = color or arg:_Get("ThemeAccent"),
 Background = arg:_Get("ThemeBackground"),
-TextColor = arg:_Get(v86[57]),
+TextColor = arg:_Get("ThemeText"),
 Font = arg._resolveFont(arg:_Get("Font")),
 Size = arg:_Get(v86[29]),
 }
