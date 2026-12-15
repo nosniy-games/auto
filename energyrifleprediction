@@ -14,6 +14,73 @@ local RunService = game:GetService("RunService")
 local GuiService = game:GetService("GuiService")
 local CollectionService = game:GetService("CollectionService")
 
+-- Wait for the reference's GUI readiness conditions before initializing anything.
+local player = Players.LocalPlayer
+local startupCancelled = false
+local startupConnections = {}
+startupConnections[#startupConnections + 1] = UIS.InputBegan:Connect(function(input)
+    if input.KeyCode == Enum.KeyCode.F2 then startupCancelled = true end
+end)
+if script then
+    startupConnections[#startupConnections + 1] = script.Destroying:Connect(function()
+        startupCancelled = true
+    end)
+end
+
+local function loadingGuiVisible(instance, playerGui)
+    if not instance:IsA("GuiObject") and not instance:IsA("ScreenGui") then return false end
+    local current = instance
+    while current and current ~= playerGui do
+        if current:IsA("ScreenGui") and not current.Enabled then return false end
+        if current:IsA("GuiObject") and not current.Visible then return false end
+        current = current.Parent
+    end
+    return current == playerGui
+end
+
+local function pastLoadingScreen()
+    if not game:IsLoaded() or not player then return false end
+    local playerGui = player:FindFirstChildOfClass("PlayerGui")
+    if not playerGui then return false end
+    local mainGui = playerGui:FindFirstChild("MainGui")
+    if not mainGui or not mainGui:IsA("ScreenGui") or not mainGui.Enabled then return false end
+    for _, instance in ipairs(playerGui:GetDescendants()) do
+        local name = instance.Name:lower()
+        if name == "loadingscreen" or name == "loadinggui" or name == "loading" then
+            if loadingGuiVisible(instance, playerGui) then return false end
+        end
+    end
+    return true
+end
+
+local function waitForGameReady()
+    local readySince, loadedAt
+    local warned = false
+    print("[Ricochet] Waiting for the loading screen to finish. F2 cancels.")
+    while not startupCancelled do
+        player = Players.LocalPlayer
+        local now = os.clock()
+        if game:IsLoaded() and not loadedAt then loadedAt = now end
+        if pastLoadingScreen() then
+            readySince = readySince or now
+            if now - readySince >= 3 then return true end
+        else
+            readySince = nil
+        end
+        if loadedAt and now - loadedAt >= 60 and not warned then
+            warned = true
+            warn("[Ricochet] Still waiting for MainGui and the loading screen to settle. F2 cancels.")
+        end
+        task.wait(0.5)
+    end
+    return false
+end
+
+local startupReady = waitForGameReady()
+for _, connection in ipairs(startupConnections) do connection:Disconnect() end
+if not startupReady then return end
+print("[Ricochet] Loading screen cleared for 3 seconds; starting.")
+
 local CONFIG = {
     RANGE = 2048,
     TEAM_CHECK = true,
@@ -51,9 +118,6 @@ if type(moveMouse) ~= "function" then
     warn("Ricochet: hypothetical host must supply mousemoverel(dx, dy).")
     return
 end
-
-local player = Players.LocalPlayer
-if not player then return end
 
 local enabled, stopped, holding = true, false, false
 local lockedTarget, route
