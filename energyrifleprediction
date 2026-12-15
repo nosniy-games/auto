@@ -18,6 +18,7 @@ local CONFIG = {
     RANGE = 2048,
     TEAM_CHECK = true,
     SEARCH_INTERVAL = 0.025,
+    TARGET_PRIORITY_INTERVAL = 0.15,
     MAX_PLANES = 48,
     NEARBY_RADIUS = 200,
     MAX_NEARBY_PARTS = 256,
@@ -203,18 +204,39 @@ local function targets()
     return list
 end
 
-local function chooseTarget(camera)
+local function targetHealth(model)
+    local humanoid = model and model:FindFirstChildOfClass("Humanoid")
+    return humanoid and humanoid.Health or math.huge
+end
+
+local function rankedTargets(camera)
     local localRoot = rootOf(player.Character)
     local origin = localRoot and localRoot.Position or camera.CFrame.Position
-    local best, bestDistance = nil, math.huge
+    local ranked = {}
     for _, model in ipairs(targets()) do
-        local position = rootOf(model).Position
-        local distance = (position - origin).Magnitude
-        if distance <= CONFIG.RANGE and distance < bestDistance then
-            best, bestDistance = model, distance
+        local root = rootOf(model)
+        if root then
+            local distance = (root.Position - origin).Magnitude
+            if distance <= CONFIG.RANGE then
+                ranked[#ranked + 1] = { model = model, distance = distance,
+                    health = targetHealth(model) }
+            end
         end
     end
-    return best
+    table.sort(ranked, function(a, b)
+        if a.health ~= b.health then return a.health < b.health end
+        if a.model == lockedTarget and b.model ~= lockedTarget then return true end
+        if b.model == lockedTarget and a.model ~= lockedTarget then return false end
+        return a.distance < b.distance
+    end)
+    local models = {}
+    for _, entry in ipairs(ranked) do models[#models + 1] = entry.model end
+    return models
+end
+
+local function chooseTarget(camera)
+    -- This is an initial candidate only. Acquisition searches the whole pool.
+    return rankedTargets(camera)[1]
 end
 
 local function makeParams(sample)
@@ -580,7 +602,7 @@ local function fastAcquire(camera, target)
     return nil
 end
 
-local function search(camera, target, token)
+local function search(camera, target, token, publishCandidate)
     if not weaponReady() then return nil end
     local root = rootOf(target)
     if not root then return nil end
@@ -612,7 +634,13 @@ local function search(camera, target, token)
             if better(candidate, best) then
                 best = candidate
                 if not previous or candidate.score < previous.score
-                    / (1 + CONFIG.PATH_HYSTERESIS) then route = candidate end
+                    / (1 + CONFIG.PATH_HYSTERESIS) then
+                    if publishCandidate then
+                        publishCandidate(candidate, target)
+                    elseif lockedTarget == target then
+                        route = candidate
+                    end
+                end
             end
         end
         return candidate
@@ -663,6 +691,64 @@ local function search(camera, target, token)
         if best and best.robustness == 4 and os.clock() - began > 0.07 then break end
     end
     return finish()
+end
+
+local function searchAnyTarget(camera, token)
+    local function alive()
+        return weaponReady() and token == generation and holding
+    end
+    if not alive() then return nil end
+    local candidates = rankedTargets(camera)
+    local lastYield = os.clock()
+    local known = {}
+
+    -- Cache inexpensive hits without interrupting the current confirmed lock.
+    for _, model in ipairs(candidates) do
+        if not alive() then return nil end
+        if eligible(model) then
+            known[model] = fastAcquire(camera, model)
+        end
+        if os.clock() - lastYield > CONFIG.FRAME_SEARCH_BUDGET then
+            task.wait()
+            lastYield = os.clock()
+        end
+    end
+
+    local function preferCurrent(hit, model)
+        if lockedTarget and route and lockedTarget ~= model and eligible(lockedTarget)
+            and targetHealth(lockedTarget) <= targetHealth(model) then
+            local current = fastAcquire(camera, lockedTarget)
+            if current then return current, lockedTarget end
+        end
+        return hit, model
+    end
+    local function publish(hit, model)
+        if not alive() or not eligible(model) then return end
+        local selected, selectedModel = preferCurrent(hit, model)
+        if selectedModel ~= lockedTarget then carry = Vector2.zero end
+        lockedTarget, route = selectedModel, selected
+    end
+
+    -- Health ordering applies to CONFIRMED paths, including ricochets. A lower-HP
+    -- candidate gets its ricochet check before a higher-HP direct hit is chosen.
+    for _, model in ipairs(candidates) do
+        if not alive() then return nil end
+        if eligible(model) then
+            local hit = known[model] and refreshRoute(camera, model, known[model],
+                makeParams(false), nativeDirection(camera), true)
+            if not hit then hit = fastAcquire(camera, model) end
+            if not hit then hit = search(camera, model, token, publish) end
+            if not alive() then return nil end
+            if hit then return preferCurrent(hit, model) end
+        end
+    end
+    -- New exposure can appear while a search yields. Keep it only if still valid.
+    if alive() and lockedTarget and eligible(lockedTarget) then
+        local current = fastAcquire(camera, lockedTarget)
+        if current then return current, lockedTarget end
+    end
+    if alive() then lockedTarget, route, carry = nil, nil, Vector2.zero end
+    return nil
 end
 
 local binding = "ReezaRicochetMouse_" .. player.UserId
@@ -787,14 +873,16 @@ RunService:BindToRenderStep(binding, Enum.RenderPriority.Camera.Value + 1, funct
         end
         if not searching and os.clock() >= nextSearch then
             searching = true
-            local token, target = generation, lockedTarget
+            local token = generation
             -- Defer work until after this frame's mouse correction.
             task.defer(function()
-                local ok, result = pcall(search, camera, target, token)
+                local ok, result, selected = pcall(searchAnyTarget, camera, token)
                 if weaponReady() and token == generation then
-                    if ok and result and (not route or (#route.sequence > 0
-                        and result.score < route.score * 0.9)) then route = result end
-                    nextSearch = os.clock() + (route and 0.3 or CONFIG.SEARCH_INTERVAL)
+                    if ok and result and selected then
+                        lockedTarget, route = selected, result
+                        lastGoodRoute, lastGoodTarget = result, selected
+                    end
+                    nextSearch = os.clock() + (route and CONFIG.TARGET_PRIORITY_INTERVAL or CONFIG.SEARCH_INTERVAL)
                     if not ok then warn("Ricochet search: " .. tostring(result)) end
                 end
                 searching = false
