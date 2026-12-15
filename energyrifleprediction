@@ -409,6 +409,11 @@ local function nearSegment(point, a, b)
     return (point - (a + delta * t)).Magnitude, delta.Magnitude * t
 end
 
+local function isRicochet(candidate)
+    -- Count actual traced segments, not the proposed sequence of wall planes.
+    return candidate and candidate.hit and candidate.points and #candidate.points >= 3 or false
+end
+
 local function humanoidAncestor(part)
     local ancestor = part.Parent
     while ancestor and ancestor ~= workspace do
@@ -634,6 +639,7 @@ local function better(a, b)
     if not a then return false end
     if not b then return true end
     if a.hit ~= b.hit then return a.hit end
+    if isRicochet(a) ~= isRicochet(b) then return isRicochet(a) end
     return a.score < b.score
 end
 
@@ -642,16 +648,14 @@ local function fastAcquire(camera, target)
     local params, reference = makeParams(false), nativeDirection(camera)
     local prior = route or (lastGoodTarget == target and lastGoodRoute)
     local current = refreshRoute(camera, target, prior, params, reference, false)
-    if current and #current.sequence == 0 then return current end
+    if isRicochet(current) then return current end
+    local fallback = current
     local goals = aimPoints(target)
-    -- Direct exposure is checked in the render loop, not behind a search coroutine.
-    for _, goal in ipairs(goals) do
-        local direct = evaluateGoal(camera, target, {}, goal, params, reference)
-        if direct then return direct end
+    if not current and prior then
+        local rescued = refreshRoute(camera, target, prior, params, reference, true)
+        if isRicochet(rescued) then return rescued end
+        fallback = rescued
     end
-    if current then return current end
-    local rescued = refreshRoute(camera, target, prior, params, reference, true)
-    if rescued then return rescued end
     if surfaceCache and surfaceCache.target == target then
         local planes = surfaceCache.planes
         for _ = 1, math.min(CONFIG.FAST_PLANE_TESTS, #planes) do
@@ -659,9 +663,16 @@ local function fastAcquire(camera, target)
             for i = 1, math.min(3, #goals) do
                 local candidate = evaluateGoal(camera, target, { planes[fastCursor] },
                     goals[i], params, reference)
-                if candidate then return candidate end
+                if isRicochet(candidate) then return candidate end
+                fallback = fallback or candidate
             end
         end
+    end
+    if fallback then return fallback end
+    -- Direct exposure is a fallback after checking the known bounce options.
+    for _, goal in ipairs(goals) do
+        local direct = evaluateGoal(camera, target, {}, goal, params, reference)
+        if direct then return direct end
     end
     return nil
 end
@@ -684,8 +695,15 @@ local function search(camera, target, token, publishCandidate)
         local retained = refreshRoute(camera, target, route, params, reference, true)
         if winner then gradeRoute(camera, target, winner, params) end
         if retained then gradeRoute(camera, target, retained, params) end
-        if retained and (not winner or retained.score <= winner.score
-            * (1 + CONFIG.PATH_HYSTERESIS) + 0.01) then return retained end
+        if retained then
+            if not winner then return retained end
+            if isRicochet(retained) ~= isRicochet(winner) then
+                return isRicochet(retained) and retained or winner
+            end
+            if retained.score <= winner.score * (1 + CONFIG.PATH_HYSTERESIS) + 0.01 then
+                return retained
+            end
+        end
         return winner
     end
 
@@ -693,12 +711,14 @@ local function search(camera, target, token, publishCandidate)
         if not weaponReady() or token ~= generation then return nil end
         -- Resolve both positions now, rather than before a long search.
         local candidate = evaluateGoal(camera, target, sequence, goal, params, nativeDirection(camera))
-        if candidate and (not best or candidate.score <= best.score) then
+        if candidate and (not best or (isRicochet(candidate) and not isRicochet(best))
+            or (isRicochet(candidate) == isRicochet(best) and candidate.score <= best.score)) then
             gradeRoute(camera, target, candidate, params)
             if better(candidate, best) then
                 best = candidate
-                if not previous or candidate.score < previous.score
-                    / (1 + CONFIG.PATH_HYSTERESIS) then
+                if not previous or (isRicochet(candidate) and not isRicochet(previous))
+                    or (isRicochet(candidate) == isRicochet(previous)
+                        and candidate.score < previous.score / (1 + CONFIG.PATH_HYSTERESIS)) then
                     if publishCandidate then
                         publishCandidate(candidate, target)
                     elseif lockedTarget == target then
@@ -710,9 +730,8 @@ local function search(camera, target, token, publishCandidate)
         return candidate
     end
 
-    -- Check every body point for direct exposure first.
+    -- Remember direct hits as fallback, then continue searching for ricochets.
     for _, goal in ipairs(goals) do tryGoal({}, goal) end
-    if best then return finish() end
 
     local planes = collectPlanes(camera.CFrame.Position, root.Position, makeParams(true), token)
     if not weaponReady() or token ~= generation then return nil end
@@ -732,7 +751,7 @@ local function search(camera, target, token, publishCandidate)
             if not alive() then return false end
             local candidate = tryGoal(sequence, goal)
             -- A route that survives every perturbation already has a good body point.
-            if candidate and candidate.robustness == 4 then break end
+            if isRicochet(candidate) and candidate.robustness == 4 then break end
         end
         return true
     end
@@ -752,7 +771,7 @@ local function search(camera, target, token, publishCandidate)
         local j = index % (#planes - 1) + 1
         if j >= i then j = j + 1 end
         if not consider({ planes[i], planes[j] }) then return finish() end
-        if best and best.robustness == 4 and os.clock() - began > 0.07 then break end
+        if isRicochet(best) and best.robustness == 4 and os.clock() - began > 0.07 then break end
     end
     return finish()
 end
@@ -801,7 +820,7 @@ local function searchAnyTarget(camera, token)
             local hit = known[model] and refreshRoute(camera, model, known[model],
                 makeParams(false), nativeDirection(camera), true)
             if not hit then hit = fastAcquire(camera, model) end
-            if not hit then hit = search(camera, model, token, publish) end
+            if not isRicochet(hit) then hit = search(camera, model, token, publish) end
             if not alive() then return nil end
             if hit then return preferCurrent(hit, model) end
         end
