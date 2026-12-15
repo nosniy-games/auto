@@ -172,8 +172,20 @@ end
 local function eligible(model)
     if not rootOf(model) or model == player.Character then return false end
     local other = Players:GetPlayerFromCharacter(model)
-    return not (other and CONFIG.TEAM_CHECK and not other.Neutral
-        and not player.Neutral and other.Team == player.Team)
+    if not other then return true end -- Explicitly tagged NPCs remain targetable.
+    if player:GetAttribute("EnvironmentID") ~= other:GetAttribute("EnvironmentID") then
+        return false
+    end
+    if CONFIG.TEAM_CHECK then
+        local localTeam = player:GetAttribute("TeamID")
+        local otherTeam = other:GetAttribute("TeamID")
+        if localTeam ~= nil and otherTeam ~= nil then
+            return localTeam ~= otherTeam
+        end
+        if not player.Neutral and not other.Neutral
+            and player.Team ~= nil and player.Team == other.Team then return false end
+    end
+    return true
 end
 
 local function targets()
@@ -467,6 +479,7 @@ local function aimError(camera, direction)
 end
 
 local function evaluate(camera, origin, position, target, sequence, params, reference, goal)
+    if not eligible(target) then return nil end
     local direction = plannedDirection(origin, position, sequence)
     if not direction then return nil end
     if not aimError(camera, direction) then return nil end
@@ -614,7 +627,7 @@ local function search(camera, target, token)
     surfaceCache = { target = target, planes = planes }
     local began, lastYield = os.clock(), os.clock()
     local function alive()
-        if not weaponReady() or token ~= generation or not rootOf(target) then return false end
+        if not weaponReady() or token ~= generation or not eligible(target) then return false end
         if os.clock() - lastYield > CONFIG.FRAME_SEARCH_BUDGET then
             task.wait()
             lastYield = os.clock()
