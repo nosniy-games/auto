@@ -98,6 +98,12 @@ local CONFIG = {
     PREDICTION_SECONDS = 0.025, -- Input-lag lead only; not projectile-flight prediction.
     MAX_LEAD_STUDS = 0.55,
     FAST_PLANE_TESTS = 4,
+    ROUTE_CACHE_SECONDS = 2,
+    GEOMETRY_CACHE_SECONDS = 0.6,
+    GEOMETRY_CACHE_DISTANCE = 2.5,
+    ADAPTIVE_MOUSE_GAIN = true,
+    MIN_ADAPTIVE_GAIN = 0.25,
+    MAX_ADAPTIVE_GAIN = 6,
     SMOOTH_SPEED = 160,
     MOUSE_GAIN = 1, -- Host/game sensitivity varies; tune this if needed.
     MAX_PIXELS_PER_SECOND = 40000,
@@ -131,6 +137,15 @@ local activationInputs = {}
 local windowFocused = true
 local FighterController
 local activeEnergyItem
+local routeCache = setmetatable({}, { __mode = "k" })
+local geometryCache = setmetatable({}, { __mode = "k" })
+local adaptiveGain, mouseSample = 1, nil
+
+local function clearCachedData()
+    routeCache = setmetatable({}, { __mode = "k" })
+    geometryCache = setmetatable({}, { __mode = "k" })
+    adaptiveGain, mouseSample = 1, nil
+end
 
 -- The supplied reference loads this controller from PlayerScripts.Controllers.
 -- Load outside the render callback; missing/failed state leaves assistance off.
@@ -219,6 +234,7 @@ local function clearAimState()
     singleCursor, pairCursor = 0, 0
     surfaceCache, lastGoodRoute, lastGoodTarget = nil, nil, nil
     fastCursor = 0
+    mouseSample = nil
 end
 
 local function reset()
@@ -234,9 +250,36 @@ local function rootOf(model)
         or model:FindFirstChild("UpperTorso") or model:FindFirstChild("Torso")
 end
 
+local function targetHoldingKatana(other, model)
+    local ok, katana = pcall(function()
+        local fighters = FighterController and FighterController._player_to_fighter
+        local fighter = other and type(fighters) == "table" and fighters[other]
+        local item = fighter and fighter.EquippedItem
+        if not item then return false end
+        local name = item.Name
+        if type(name) ~= "string" then
+            name = type(item.Info) == "table" and item.Info.Name or nil
+        end
+        if type(name) ~= "string" then
+            name = type(item.Data) == "table" and item.Data.Name or nil
+        end
+        -- The reference's Data.FOVOffset == 5 deflect state is a subset of
+        -- holding Katana. Skip Katana in every state, including that one.
+        return name == "Katana"
+    end)
+    if ok and katana then return true end
+    if model and type(model.GetChildren) == "function" then
+        for _, child in ipairs(model:GetChildren()) do
+            if child:IsA("Tool") and child.Name == "Katana" then return true end
+        end
+    end
+    return false
+end
+
 local function eligible(model)
     if not rootOf(model) or model == player.Character then return false end
     local other = Players:GetPlayerFromCharacter(model)
+    if targetHoldingKatana(other, model) then return false end
     if not other then return true end -- Explicitly tagged NPCs remain targetable.
     if player:GetAttribute("EnvironmentID") ~= other:GetAttribute("EnvironmentID") then
         return false
@@ -643,48 +686,118 @@ local function better(a, b)
     return a.score < b.score
 end
 
+local function rememberRoute(target, candidate)
+    if candidate and candidate.hit then
+        routeCache[target] = { candidate = candidate, at = os.clock() }
+    end
+    return candidate
+end
+
+local function cachedRoute(target)
+    local cached = routeCache[target]
+    if not cached then return nil end
+    if os.clock() - cached.at > CONFIG.ROUTE_CACHE_SECONDS then
+        routeCache[target] = nil
+        return nil
+    end
+    return cached.candidate -- Always revalidated before any mouse movement.
+end
+
+local function cachedPlanes(target, origin, position)
+    local cached = geometryCache[target]
+    if not cached or os.clock() - cached.at > CONFIG.GEOMETRY_CACHE_SECONDS
+        or (cached.origin - origin).Magnitude > CONFIG.GEOMETRY_CACHE_DISTANCE
+        or (cached.position - position).Magnitude > CONFIG.GEOMETRY_CACHE_DISTANCE then return nil end
+    return cached.planes
+end
+
+local function learnMouseGain(current, command, observed)
+    local energy = command:Dot(command)
+    if energy < 16 or observed.Magnitude < 0.5 then return current end
+    local response = observed:Dot(command) / energy
+    if response < 0.04 or response > 4 then return current end
+    if observed.Unit:Dot(command.Unit) < 0.9 then return current end
+    local desired = math.clamp(1 / response, CONFIG.MIN_ADAPTIVE_GAIN, CONFIG.MAX_ADAPTIVE_GAIN)
+    desired = math.clamp(desired, current * 0.5, current * 2)
+    return math.clamp(current + (desired - current) * 0.65,
+        CONFIG.MIN_ADAPTIVE_GAIN, CONFIG.MAX_ADAPTIVE_GAIN)
+end
+
+local function sampleMouseResponse(camera)
+    local sample = mouseSample
+    mouseSample = nil
+    if not CONFIG.ADAPTIVE_MOUSE_GAIN or not sample then return end
+    local elapsed = os.clock() - sample.at
+    if sample.camera ~= camera or sample.mode ~= UIS.MouseBehavior
+        or elapsed < 0.001 or elapsed > 0.1
+        or math.abs(camera.FieldOfView - sample.fov) > 0.5 then return end
+    local observed
+    if sample.mode == Enum.MouseBehavior.LockCenter then
+        local oldLookError = aimError(camera, sample.look)
+        if oldLookError then observed = oldLookError * -1 end
+    else
+        local current = pointer(camera)
+        local size = camera.ViewportSize
+        if math.min(current.X, current.Y, size.X - current.X, size.Y - current.Y,
+            sample.pointer.X, sample.pointer.Y, size.X - sample.pointer.X,
+            size.Y - sample.pointer.Y) < 6 then return end
+        observed = current - sample.pointer
+    end
+    if observed then adaptiveGain = learnMouseGain(adaptiveGain, sample.command, observed) end
+end
+
+local function captureMouseCommand(camera, command)
+    return { camera = camera, mode = UIS.MouseBehavior, fov = camera.FieldOfView,
+        look = camera.CFrame.LookVector, pointer = pointer(camera),
+        command = command, at = os.clock() }
+end
+
 local function fastAcquire(camera, target)
-    if not weaponReady() then return nil end
+    if not weaponReady() or not eligible(target) then return nil end
     local params, reference = makeParams(false), nativeDirection(camera)
-    local prior = route or (lastGoodTarget == target and lastGoodRoute)
+    local prior = cachedRoute(target) or route or (lastGoodTarget == target and lastGoodRoute)
     local current = refreshRoute(camera, target, prior, params, reference, false)
-    if isRicochet(current) then return current end
+    if isRicochet(current) then return rememberRoute(target, current) end
     local fallback = current
     local goals = aimPoints(target)
     if not current and prior then
         local rescued = refreshRoute(camera, target, prior, params, reference, true)
-        if isRicochet(rescued) then return rescued end
+        if isRicochet(rescued) then return rememberRoute(target, rescued) end
         fallback = rescued
     end
-    if surfaceCache and surfaceCache.target == target then
-        local planes = surfaceCache.planes
+    local stored = geometryCache[target]
+    local planes = stored and stored.planes
+        or (surfaceCache and surfaceCache.target == target and surfaceCache.planes)
+    if planes then
         for _ = 1, math.min(CONFIG.FAST_PLANE_TESTS, #planes) do
             fastCursor = fastCursor % #planes + 1
             for i = 1, math.min(3, #goals) do
                 local candidate = evaluateGoal(camera, target, { planes[fastCursor] },
                     goals[i], params, reference)
-                if isRicochet(candidate) then return candidate end
+                if isRicochet(candidate) then return rememberRoute(target, candidate) end
                 fallback = fallback or candidate
             end
         end
     end
-    if fallback then return fallback end
+    if fallback then return rememberRoute(target, fallback) end
     -- Direct exposure is a fallback after checking the known bounce options.
     for _, goal in ipairs(goals) do
         local direct = evaluateGoal(camera, target, {}, goal, params, reference)
-        if direct then return direct end
+        if direct then return rememberRoute(target, direct) end
     end
     return nil
 end
 
 local function search(camera, target, token, publishCandidate)
-    if not weaponReady() then return nil end
+    if not weaponReady() or not eligible(target) then return nil end
     local root = rootOf(target)
     if not root then return nil end
     local params = makeParams(false)
     local goals = aimPoints(target)
     local best
-    local previous = refreshRoute(camera, target, route, params, nativeDirection(camera), true)
+    local previous = refreshRoute(camera, target, cachedRoute(target) or route,
+        params, nativeDirection(camera), true)
+    if isRicochet(previous) then return rememberRoute(target, previous) end
     if previous then gradeRoute(camera, target, previous, params) end
 
     local function finish()
@@ -716,6 +829,7 @@ local function search(camera, target, token, publishCandidate)
             gradeRoute(camera, target, candidate, params)
             if better(candidate, best) then
                 best = candidate
+                rememberRoute(target, candidate)
                 if not previous or (isRicochet(candidate) and not isRicochet(previous))
                     or (isRicochet(candidate) == isRicochet(previous)
                         and candidate.score < previous.score / (1 + CONFIG.PATH_HYSTERESIS)) then
@@ -733,7 +847,15 @@ local function search(camera, target, token, publishCandidate)
     -- Remember direct hits as fallback, then continue searching for ricochets.
     for _, goal in ipairs(goals) do tryGoal({}, goal) end
 
-    local planes = collectPlanes(camera.CFrame.Position, root.Position, makeParams(true), token)
+    local origin, position = camera.CFrame.Position, root.Position
+    local planes = cachedPlanes(target, origin, position)
+    if not planes then
+        planes = collectPlanes(origin, position, makeParams(true), token)
+        if weaponReady() and token == generation then
+            geometryCache[target] = { planes = planes, origin = origin,
+                position = position, at = os.clock() }
+        end
+    end
     if not weaponReady() or token ~= generation then return nil end
     surfaceCache = { target = target, planes = planes }
     local began, lastYield = os.clock(), os.clock()
@@ -892,6 +1014,7 @@ local function stop()
     if stopped then return end
     stopped = true
     reset()
+    clearCachedData()
     RunService:UnbindFromRenderStep(binding)
     for _, connection in ipairs(connections) do connection:Disconnect() end
     for _, segment in ipairs(segments) do segment.a:Destroy(); segment.b:Destroy() end
@@ -920,7 +1043,10 @@ end)
 connections[#connections + 1] = UIS.WindowFocused:Connect(function()
     windowFocused = true
 end)
-connections[#connections + 1] = player.CharacterAdded:Connect(reset)
+connections[#connections + 1] = player.CharacterAdded:Connect(function()
+    clearCachedData()
+    reset()
+end)
 if script then connections[#connections + 1] = script.Destroying:Connect(stop) end
 
 RunService:BindToRenderStep(binding, Enum.RenderPriority.Camera.Value + 1, function(dt)
@@ -933,6 +1059,7 @@ RunService:BindToRenderStep(binding, Enum.RenderPriority.Camera.Value + 1, funct
     local equipped = equippedEnergyItem()
     if equipped ~= activeEnergyItem then
         activeEnergyItem = equipped
+        clearCachedData()
         clearAimState() -- Invalidate pending search work and retain held input states.
     end
     if not equipped then return end
@@ -940,6 +1067,7 @@ RunService:BindToRenderStep(binding, Enum.RenderPriority.Camera.Value + 1, funct
         and not UIS:GetFocusedTextBox() then
         holding = true
     end
+    if holding then sampleMouseResponse(camera) end
     if holding and lockedTarget and not eligible(lockedTarget) then
         generation, lockedTarget, route = generation + 1, nil, nil
         carry, nextSearch = Vector2.zero, 0
@@ -983,19 +1111,21 @@ RunService:BindToRenderStep(binding, Enum.RenderPriority.Camera.Value + 1, funct
                     if errorPixels.Magnitude > CONFIG.DEADZONE_PIXELS then
                         local safeDt = math.clamp(dt, 0, 1 / 30)
                         local delta = errorPixels * (1 - math.exp(-CONFIG.SMOOTH_SPEED * safeDt))
-                            * CONFIG.MOUSE_GAIN
+                            * CONFIG.MOUSE_GAIN * (CONFIG.ADAPTIVE_MOUSE_GAIN and adaptiveGain or 1)
                         local maximum = CONFIG.MAX_PIXELS_PER_SECOND * safeDt
                         if delta.Magnitude > maximum then delta = delta.Unit * maximum end
                         carry = carry + delta
                         local dx, dy = math.round(carry.X), math.round(carry.Y)
                         carry = carry - Vector2.new(dx, dy)
                         if (dx ~= 0 or dy ~= 0) and weaponReady() then
+                            local sentSample = captureMouseCommand(camera, Vector2.new(dx, dy))
                             local ok, err = pcall(moveMouse, dx, dy)
                             if not ok then
                                 warn("Ricochet mouse adapter failed: " .. tostring(err))
                                 stop()
                                 return
                             end
+                            mouseSample = sentSample
                         end
                     else carry = Vector2.zero end
                 end
