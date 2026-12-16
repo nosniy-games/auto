@@ -250,36 +250,9 @@ local function rootOf(model)
         or model:FindFirstChild("UpperTorso") or model:FindFirstChild("Torso")
 end
 
-local function targetHoldingKatana(other, model)
-    local ok, katana = pcall(function()
-        local fighters = FighterController and FighterController._player_to_fighter
-        local fighter = other and type(fighters) == "table" and fighters[other]
-        local item = fighter and fighter.EquippedItem
-        if not item then return false end
-        local name = item.Name
-        if type(name) ~= "string" then
-            name = type(item.Info) == "table" and item.Info.Name or nil
-        end
-        if type(name) ~= "string" then
-            name = type(item.Data) == "table" and item.Data.Name or nil
-        end
-        -- The reference's Data.FOVOffset == 5 deflect state is a subset of
-        -- holding Katana. Skip Katana in every state, including that one.
-        return name == "Katana"
-    end)
-    if ok and katana then return true end
-    if model and type(model.GetChildren) == "function" then
-        for _, child in ipairs(model:GetChildren()) do
-            if child:IsA("Tool") and child.Name == "Katana" then return true end
-        end
-    end
-    return false
-end
-
 local function eligible(model)
     if not rootOf(model) or model == player.Character then return false end
     local other = Players:GetPlayerFromCharacter(model)
-    if targetHoldingKatana(other, model) then return false end
     if not other then return true end -- Explicitly tagged NPCs remain targetable.
     if player:GetAttribute("EnvironmentID") ~= other:GetAttribute("EnvironmentID") then
         return false
@@ -753,7 +726,7 @@ local function captureMouseCommand(camera, command)
 end
 
 local function fastAcquire(camera, target)
-    if not weaponReady() or not eligible(target) then return nil end
+    if not weaponReady() then return nil end
     local params, reference = makeParams(false), nativeDirection(camera)
     local prior = cachedRoute(target) or route or (lastGoodTarget == target and lastGoodRoute)
     local current = refreshRoute(camera, target, prior, params, reference, false)
@@ -789,7 +762,7 @@ local function fastAcquire(camera, target)
 end
 
 local function search(camera, target, token, publishCandidate)
-    if not weaponReady() or not eligible(target) then return nil end
+    if not weaponReady() then return nil end
     local root = rootOf(target)
     if not root then return nil end
     local params = makeParams(false)
